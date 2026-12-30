@@ -46,24 +46,6 @@ load(fullfile(fname));
 
 solid_mask = (mask_smooth == Re);
 
-% --- singular values ---
-singvals = diag(S_mf);
-nsv = numel(singvals);
-
-% Plot singular values
-fig = figure('Visible','off');
-if plot_log_scale
-    semilogy(1:nsv, singvals, 'o-', 'LineWidth', 1.5);
-else
-    plot(1:nsv, singvals, 'o-', 'LineWidth', 1.5);
-end
-xlabel('singular value index'); ylabel('\sigma'); grid on;
-title('Singular values (matrix-free)');
-saveas(fig, fullfile(out_dir,'singular_values.png'));
-saveas(fig, fullfile(out_dir,'singular_values.fig'));
-close(fig);
-
-
 load('real_u_forc.mat');
 load('real_v_forc.mat');
 load('real_w_forc.mat');
