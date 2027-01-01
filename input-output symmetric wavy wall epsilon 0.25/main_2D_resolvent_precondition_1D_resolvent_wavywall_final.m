@@ -17,9 +17,11 @@ load dUdy_mean_zt.mat
 load dVdx_mean_zt.mat
 load dVdy_mean_zt.mat
 
-Ny=120;
-Nx=120;
+Ny=30;
+Nx=30;
 epsilon = 0.25;
+wall_type = 'symmetric'; % 'symmetric' or 'asymmetric' wavy wall; must match the loaded base flow
+enforce_symmetry = true; % true: enforce the exact symmetry of wall_type; false: use the DNS mean unchanged
 h = 1; y0 = h;
 A1 = epsilon; A2 = epsilon;
 Lx = 2.4
@@ -27,7 +29,7 @@ Ly1 = 1.0 + 1.0999*epsilon; % Half-height
 Re = 500;
 
 %%Compute Mask function
-%main_mask_signed_distance_function_wavywall; % mask loaded from the eps 0.25 100x100 file used by the LU run
+main_mask_signed_distance_function_wavywall; % generates the mask file for the current Nx, Ny and epsilon
 
 fname = sprintf('mask_smooth_wavywall_Re%d_%dx%d_epsilon_%.2f.mat', Re, Ny, Nx, epsilon);
 load(fname);
@@ -43,6 +45,36 @@ U_f  = u_mean_zt;  V_f  = v_mean_zt;     % [Ny_f x Nx_f]
 Ux_f = dUdx_mean_zt; Uy_f = dUdy_mean_zt;
 Vx_f = dVdx_mean_zt; Vy_f = dVdy_mean_zt;
 K_f  = mask_smooth;                        % [Ny_f x Nx_f]
+
+%% Fix 1: enforce the exact symmetry of the base flow, before interpolation
+% The time-averaged DNS flow is slightly asymmetric (0.03% in U, 2.7% in V). At high kz
+% the first two singular values are so close that this is enough to move the leading
+% mode to one wall. Averaging each field with its mirror image removes the asymmetry.
+if enforce_symmetry
+    if strcmp(wall_type,'asymmetric')
+        % Both walls follow -A*sin(2*pi*x/Lx): the flow repeats itself after a shift of
+        % half a wavelength in x and a flip in y, (x,y) -> (x+Lx/2,-y).
+        % circshift(...,2) shifts along x (columns); flipud flips y (rows). Nx must be even.
+        mirror = @(F) flipud(circshift(F,size(F,2)/2,2));
+    else
+        % The walls are mirror images about y = 0: flip in y only, (x,y) -> (x,-y)
+        mirror = @(F) flipud(F);
+    end
+    % These fields keep their sign under the mirror operation: average with a plus sign
+    U_f  = (U_f  + mirror(U_f))/2;   % U
+    Ux_f = (Ux_f + mirror(Ux_f))/2;  % dU/dx
+    Vy_f = (Vy_f + mirror(Vy_f))/2;  % dV/dy
+    % These fields change sign (V and d/dy both reverse when y -> -y): use a minus sign
+    V_f  = (V_f  - mirror(V_f))/2;   % V
+    Uy_f = (Uy_f - mirror(Uy_f))/2;  % dU/dy
+    Vx_f = (Vx_f - mirror(Vx_f))/2;  % dV/dx
+    % The wall mask keeps its sign; this removes its small numerical asymmetry
+    mask_smooth = (mask_smooth + mirror(mask_smooth))/2;
+    disp(['Base flow: exact symmetry enforced for the ' wall_type ' wavy wall'])
+else
+    % Use the DNS mean as it is
+    disp('Base flow: DNS mean used unchanged')
+end
 
 %% Spectral operators
 [x,Dxx] = fourdif(Nx,2);
@@ -196,10 +228,10 @@ assert(all(isfinite(params.V_mat),'all'), ...
 benchmark_Nx_list = [30 60 100 140];
 benchmark_Ny_list = [30 60 100 140];
 
-nsv = 1;
+nsv = 4; % four values, to check that only the first two can be mixed
 opts.tol = 1e-8;
 opts.maxit = 200;
-opts.p = 5;
+opts.p = 15; % must exceed nsv
 opts.disp=1;
 
 if matrix_free
@@ -221,6 +253,9 @@ if matrix_free
 
     matrix_free_svd_cpu_start = cputime; % command to measure cput time
     [U_mf,S_mf,V_mf] = svds(H_mf,[3*Nx*Ny,3*Nx*Ny],nsv,'largest',opts);
+    % Fix 2: svds can mix the first two modes; keep its values, then separate the two modes
+    sigma_svds = diag(S_mf); % singular values from svds, before the correction
+    [U_mf,S_mf,V_mf] = separate_leading_pair(H_mf,U_mf,S_mf,V_mf);
     matrix_free_svd_cpu_time_s = cputime-matrix_free_svd_cpu_start;
     matrix_free_total_cpu_time_s = cputime-matrix_free_total_cpu_start;
     sigma_mf = diag(S_mf);
@@ -235,7 +270,7 @@ if matrix_free
 
     save(sprintf('resolvent_results_matrixfree_NxNy%d.mat', Nx), ...
         'U_mf', 'S_mf', 'V_mf', ...
-        'sigma_mf', ...
+        'sigma_mf', 'sigma_svds', ...
         'params', ...
         'matrix_free_setup_cpu_time_s', ...
         'matrix_free_svd_cpu_time_s', ...
@@ -698,6 +733,43 @@ for j = 1:size(U,2)
     err(j) = norm(U_aligned(:,j)-U_ref(:,j))/norm(U_ref(:,j));
 end
 end
+
+function [U,S,V] = separate_leading_pair(H,U,S,V)
+% Fix 2: separate the first two singular modes, using only the forward operator H.
+% svds needs the exact transpose of H, but the continuous adjoint is only close to it
+% (difference below 1% at 120x120). When sigma_1 and sigma_2 are closer than this, svds
+% returns mixtures of the two modes. The plane spanned by the two modes is still accurate,
+% so the true modes are found by solving a small SVD inside this plane.
+% Input : H = matrix-free operator; U, S, V = svds results (n = 3*Nx*Ny)
+% Output: U, S, V with the first two modes corrected; the other modes are not changed
+
+min_gap = 0.05; % smallest allowed gap between modes 2 and 3, well above the adjoint error
+sigma = diag(S); % singular values from svds, largest first
+gap_12 = (sigma(1)-sigma(2))/sigma(1); % relative gap between modes 1 and 2: small means they can mix
+gap_23 = (sigma(2)-sigma(3))/sigma(1); % relative gap between modes 2 and 3: large means mode 3 stays out
+
+% Print the values, to check that only the first two can be mixed
+fprintf('Leading singular values from svds:%s\n',sprintf(' %.8f',sigma));
+fprintf('(s1-s2)/s1 = %.2e, (s2-s3)/s1 = %.2e\n',gap_12,gap_23);
+
+% If mode 3 is also close, two modes are not enough: warn and keep the svds results
+if gap_23 < min_gap
+    warning('The third mode may also be mixed; svds results are left unchanged.');
+    return
+end
+
+% Step 1: make the two forcing modes exactly orthonormal (n x 2); they span the same plane
+[V12,~] = qr(V(:,1:2),0);
+% Step 2: apply H to each one (n x 2); two GMRES solves, no adjoint is used
+HV = [H(V12(:,1),'notransp'), H(V12(:,2),'notransp')];
+% Step 3: SVD of this thin matrix gives the true gains S (2 x 2, largest first), the
+% response modes U (n x 2) and the rotation Q (2 x 2) that separates the two modes
+[U(:,1:2),S(1:2,1:2),Q] = svd(HV,'econ');
+% Step 4: rotate the two forcing modes by Q to get the true forcing modes (n x 2)
+V(:,1:2) = V12*Q;
+fprintf('Corrected s1 = %.8f, s2 = %.8f\n',S(1,1),S(2,2)); % gains after the correction
+end
+
 
 function H_f=H_fun(f,tflag,params)
 
