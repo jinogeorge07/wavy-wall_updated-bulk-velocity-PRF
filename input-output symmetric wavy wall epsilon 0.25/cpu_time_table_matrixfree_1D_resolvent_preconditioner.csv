@@ -1,0 +1,2 @@
+matrix_free_memory_MB,matrix_free_preconditioner_setup_cpu_s,matrix_free_svds_cpu_s,matrix_free_total_cpu_s
+40.9782791137695,1.546875,775.125,776.671875
